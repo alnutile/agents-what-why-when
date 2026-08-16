@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cloud Managed Agent — Demo</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <style>
+      /* keep long bash output from breaking the layout */
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      ::-webkit-scrollbar { width: 10px; height: 10px; }
+      ::-webkit-scrollbar-thumb { background: #334155; border-radius: 6px; }
+
+      /* rendered markdown inside agent chat bubbles (reports, coaching) */
+      .md h1, .md h2, .md h3 { font-weight: 700; margin: .6em 0 .3em; line-height: 1.25; }
+      .md h1 { font-size: 1.25rem; } .md h2 { font-size: 1.15rem; } .md h3 { font-size: 1.05rem; }
+      .md p { margin: .45em 0; }
+      .md ul, .md ol { margin: .45em 0; padding-left: 1.3em; }
+      .md ul { list-style: disc; } .md ol { list-style: decimal; } .md li { margin: .15em 0; }
+      .md strong { color: #fff; font-weight: 700; }
+      .md code { background: #0b1220; padding: .1em .35em; border-radius: 4px; font-size: .9em; }
+      .md pre { background: #0b1220; padding: .6em; border-radius: 8px; overflow-x: auto; margin: .5em 0; }
+      .md pre code { background: none; padding: 0; }
+      .md table { border-collapse: collapse; display: block; overflow-x: auto; margin: .5em 0; font-size: .92em; }
+      .md th, .md td { border: 1px solid #334155; padding: .3em .6em; text-align: left; white-space: nowrap; }
+      .md th { background: #0b1220; }
+      .md a { color: #818cf8; text-decoration: underline; }
+      .md blockquote { border-left: 3px solid #475569; padding-left: .7em; color: #cbd5e1; margin: .4em 0; }
+    </style>
+  </head>
+  <body class="h-screen bg-slate-950 text-slate-100 overflow-hidden">
+    <div class="h-full flex flex-col">
+      <!-- top bar -->
+      <header class="flex items-center justify-between px-6 py-3 border-b border-slate-800 shrink-0">
+        <div class="flex items-center gap-3">
+          <span class="text-lg font-semibold">Cloud Managed Agent</span>
+          <span class="text-sm text-slate-400">live sandbox demo</span>
+          <span id="mode" class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-700 text-slate-300">…</span>
+        </div>
+        <div class="flex items-center gap-3">
+          <span id="session" class="text-xs text-slate-500 mono"></span>
+          <span id="pill" class="px-3 py-1 rounded-full text-sm font-medium bg-slate-700 text-slate-200">idle</span>
+        </div>
+      </header>
+
+      <!-- two-pane body -->
+      <main class="flex-1 flex min-h-0">
+        <!-- LEFT: chat -->
+        <section class="w-1/2 flex flex-col min-h-0 border-r border-slate-800">
+          <div id="chat" class="flex-1 overflow-y-auto p-6 space-y-4"></div>
+
+          <!-- composer -->
+          <form id="composer" class="p-4 border-t border-slate-800 shrink-0">
+            <div id="attach-chip" class="hidden mb-2 inline-flex items-center gap-2 text-sm bg-slate-800 rounded-full px-3 py-1">
+              <span id="attach-name" class="mono"></span>
+              <button type="button" id="attach-clear" class="text-slate-400 hover:text-white">✕</button>
+            </div>
+            <div class="flex items-end gap-2">
+              <label class="cursor-pointer px-3 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-lg" title="Attach a file">
+                📎
+                <input id="file" type="file" class="hidden" />
+              </label>
+              <textarea id="text" rows="1" placeholder="Message the agent…  (attach a file for the first run)"
+                class="flex-1 resize-none bg-slate-800 rounded-xl px-4 py-3 text-base outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-500"></textarea>
+              <button id="send" type="submit"
+                class="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 font-medium disabled:opacity-50">Send</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- RIGHT: agent internals -->
+        <section class="w-1/2 flex flex-col min-h-0 bg-slate-900/40">
+          <div class="flex items-center justify-between px-6 py-3 border-b border-slate-800 shrink-0">
+            <span class="font-semibold">Agent internals</span>
+            <span class="text-xs text-slate-500">tool calls · bash · stdout — live</span>
+          </div>
+          <div id="internals" class="flex-1 overflow-y-auto p-4 space-y-2 text-sm mono"></div>
+        </section>
+      </main>
+    </div>
+
+    <script>
+      // ---- state ------------------------------------------------------------
+      let conversationId = null;
+      let sessionId = null;
+      let ws = null;
+      let pendingFile = null;
+
+      const el = (id) => document.getElementById(id);
+      const chat = el('chat');
+      const internals = el('internals');
+
+      // ---- helpers ----------------------------------------------------------
+      function setPill(status) {
+        const map = {
+          idle:    ['idle', 'bg-slate-700 text-slate-200'],
+          queued:  ['queued', 'bg-amber-600/80 text-white'],
+          running: ['running', 'bg-blue-600 text-white animate-pulse'],
+          done:    ['done', 'bg-emerald-600 text-white'],
+          error:   ['error', 'bg-rose-600 text-white'],
+        };
+        const [label, cls] = map[status] || map.idle;
+        el('pill').className = 'px-3 py-1 rounded-full text-sm font-medium ' + cls;
+        el('pill').textContent = label;
+      }
+
+      function atBottom(node) {
+        return node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+      }
+      function autoscroll(node, wasAtBottom) {
+        if (wasAtBottom) node.scrollTop = node.scrollHeight;
+      }
+
+      function addBubble({ role, text, fileName }) {
+        const wasAtBottom = atBottom(chat);
+        const wrap = document.createElement('div');
+        wrap.className = 'flex ' + (role === 'user' ? 'justify-end' : 'justify-start');
+        const bubble = document.createElement('div');
+        bubble.className =
+          'max-w-[85%] rounded-2xl px-4 py-3 leading-relaxed ' +
+          (role === 'user'
+            ? 'bg-indigo-600 text-white'
+            : 'bg-slate-800 text-slate-100');
+        if (fileName) {
+          const chip = document.createElement('div');
+          chip.className = 'mb-2 inline-flex items-center gap-2 text-xs bg-black/20 rounded-full px-2 py-1 mono';
+          chip.textContent = '📎 ' + fileName;
+          bubble.appendChild(chip);
+        }
+        if (text) {
+          const t = document.createElement('div');
+          if (role === 'agent' && window.marked) {
+            t.className = 'md';
+            t.innerHTML = window.marked.parse(text);
+          } else {
+            t.className = 'whitespace-pre-wrap';
+            t.textContent = text;
+          }
+          bubble.appendChild(t);
+        }
+        wrap.appendChild(bubble);
+        chat.appendChild(wrap);
+        autoscroll(chat, wasAtBottom);
+      }
+
+      function addImageBubble({ name, dataUrl }) {
+        const wasAtBottom = atBottom(chat);
+        const wrap = document.createElement('div');
+        wrap.className = 'flex justify-start';
+        const bubble = document.createElement('div');
+        bubble.className = 'max-w-[90%] rounded-2xl p-2 bg-slate-800';
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = name || 'generated visual';
+        img.className = 'rounded-lg max-w-full block';
+        img.onload = () => autoscroll(chat, wasAtBottom);
+        bubble.appendChild(img);
+        if (name) {
+          const cap = document.createElement('div');
+          cap.className = 'mt-1 text-xs text-slate-400 mono';
+          cap.textContent = '🖼 ' + name;
+          bubble.appendChild(cap);
+        }
+        wrap.appendChild(bubble);
+        chat.appendChild(wrap);
+        autoscroll(chat, wasAtBottom);
+      }
+
+      function addInternal(event) {
+        const wasAtBottom = atBottom(internals);
+        const row = document.createElement('div');
+        if (event.type === 'agent.step') {
+          const { label, detail } = event.payload;
+          row.className = 'flex gap-2 items-start';
+          row.innerHTML =
+            '<span class="text-indigo-400 shrink-0">▸</span>' +
+            '<div><span class="text-slate-100">' + escapeHtml(label) + '</span>' +
+            (detail ? '<span class="text-slate-400"> — ' + linkify(detail) + '</span>' : '') +
+            '</div>';
+        } else if (event.type === 'agent.output') {
+          const { stream, text } = event.payload;
+          row.className = 'ml-5 rounded bg-black/40 px-3 py-2 text-slate-300 whitespace-pre-wrap';
+          row.innerHTML =
+            '<span class="' + (stream === 'stderr' ? 'text-rose-400' : 'text-emerald-400') + '">' +
+            (stream || 'stdout') + '$ </span>' + escapeHtml(text);
+        } else if (event.type === 'job.status') {
+          setPill(event.payload.status);
+          row.className = 'text-xs text-slate-500 py-1';
+          row.textContent = '· status: ' + event.payload.status +
+            (event.payload.message ? ' (' + event.payload.message + ')' : '');
+        } else {
+          return;
+        }
+        internals.appendChild(row);
+        autoscroll(internals, wasAtBottom);
+      }
+
+      // escape, then turn any http(s) URL into a clickable link (for the Console link)
+      function linkify(s) {
+        return escapeHtml(s).replace(
+          /(https?:\/\/[^\s]+)/g,
+          '<a href="$1" target="_blank" rel="noopener" class="text-indigo-400 underline">$1</a>'
+        );
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, (c) =>
+          ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      }
+
+      function divider(text) {
+        const d = document.createElement('div');
+        d.className = 'text-center text-xs text-slate-600 py-2';
+        d.textContent = '— ' + text + ' —';
+        internals.appendChild(d);
+        internals.scrollTop = internals.scrollHeight;
+      }
+
+      // ---- websocket --------------------------------------------------------
+      function connectWs() {
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        ws = new WebSocket(proto + '://' + location.host + '/ws');
+        ws.onopen = () => {
+          if (conversationId != null)
+            ws.send(JSON.stringify({ type: 'subscribe', conversationId }));
+        };
+        ws.onmessage = (e) => {
+          const event = JSON.parse(e.data);
+          if (event.type === 'message.final') {
+            addBubble({ role: 'agent', text: event.payload.text });
+            el('send').disabled = false;
+            refreshSessionLabel();
+          } else if (event.type === 'agent.image') {
+            addImageBubble(event.payload);
+          } else {
+            addInternal(event);
+          }
+        };
+        ws.onclose = () => setTimeout(connectWs, 1000); // survive reconnects
+      }
+
+      async function refreshSessionLabel() {
+        // pull the persisted session id so the "memory" is visible on screen
+        const r = await fetch('/api/conversations/' + conversationId);
+        const data = await r.json();
+        sessionId = data.conversation.agent_session_id;
+        el('session').textContent = sessionId ? 'session ' + sessionId : '';
+      }
+
+      // ---- boot -------------------------------------------------------------
+      async function showMode() {
+        try {
+          const m = await (await fetch('/api/mode')).json();
+          const el2 = el('mode');
+          if (m.real) {
+            el2.textContent = 'REAL agent · ' + m.model;
+            el2.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-600 text-white';
+          } else {
+            el2.textContent = 'STUB (canned demo)';
+            el2.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-600 text-white';
+          }
+        } catch {
+          el('mode').textContent = 'server offline';
+        }
+      }
+
+      async function boot() {
+        connectWs();
+        showMode();
+        // restore last conversation across refreshes via localStorage
+        const saved = localStorage.getItem('conversationId');
+        if (saved) {
+          const ok = await loadConversation(Number(saved));
+          if (!ok) await newConversation();
+        } else {
+          await newConversation();
+        }
+      }
+
+      async function newConversation() {
+        const r = await fetch('/api/conversations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Demo conversation' }),
+        });
+        const data = await r.json();
+        conversationId = data.id;
+        localStorage.setItem('conversationId', String(conversationId));
+        if (ws && ws.readyState === ws.OPEN)
+          ws.send(JSON.stringify({ type: 'subscribe', conversationId }));
+      }
+
+      async function loadConversation(id) {
+        const r = await fetch('/api/conversations/' + id);
+        if (!r.ok) return false;
+        const data = await r.json();
+        conversationId = id;
+        localStorage.setItem('conversationId', String(id));
+        sessionId = data.conversation.agent_session_id;
+        el('session').textContent = sessionId ? 'session ' + sessionId : '';
+
+        // rebuild chat (attach file chips to their user message)
+        const fileByMsg = {};
+        for (const f of data.files) fileByMsg[f.message_id] = f.original_name;
+        for (const m of data.messages) {
+          addBubble({ role: m.role, text: m.text, fileName: fileByMsg[m.id] });
+        }
+        // replay internals so a mid-run refresh keeps the timeline
+        if (data.events.length) divider('replaying ' + data.events.length + ' past events');
+        for (const ev of data.events) {
+          if (ev.type === 'agent.image') addImageBubble(ev.payload);
+          else addInternal(ev);
+        }
+
+        if (ws && ws.readyState === ws.OPEN)
+          ws.send(JSON.stringify({ type: 'subscribe', conversationId }));
+        return true;
+      }
+
+      // ---- composer ---------------------------------------------------------
+      el('file').addEventListener('change', (e) => {
+        pendingFile = e.target.files[0] || null;
+        if (pendingFile) {
+          el('attach-name').textContent = pendingFile.name;
+          el('attach-chip').classList.remove('hidden');
+        }
+      });
+      el('attach-clear').addEventListener('click', () => {
+        pendingFile = null;
+        el('file').value = '';
+        el('attach-chip').classList.add('hidden');
+      });
+
+      // grow textarea a little, submit on Enter (Shift+Enter = newline)
+      el('text').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          el('composer').requestSubmit();
+        }
+      });
+
+      el('composer').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const text = el('text').value.trim();
+        if (!text && !pendingFile) return;
+
+        // optimistic user bubble
+        addBubble({ role: 'user', text, fileName: pendingFile ? pendingFile.name : null });
+        if (pendingFile) divider('new run: ' + pendingFile.name);
+
+        const form = new FormData();
+        form.append('conversationId', conversationId);
+        form.append('text', text);
+        if (pendingFile) form.append('file', pendingFile);
+
+        // reset composer
+        el('text').value = '';
+        el('attach-clear').click();
+        el('send').disabled = true;
+        setPill('queued');
+
+        try {
+          const r = await fetch('/api/messages', { method: 'POST', body: form });
+          if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            addBubble({ role: 'agent', text: '⚠️ ' + (err.error || ('Upload failed (' + r.status + ')')) });
+            el('send').disabled = false;
+            setPill('error');
+            return;
+          }
+          // the reply + internals arrive over the websocket
+        } catch (e) {
+          addBubble({ role: 'agent', text: '⚠️ Could not reach the server. Is it running? (npm start)' });
+          el('send').disabled = false;
+          setPill('error');
+        }
+      });
+
+      boot();
+    </script>
+  </body>
+</html>
